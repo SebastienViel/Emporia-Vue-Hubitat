@@ -41,12 +41,13 @@ metadata {
             45: "45 Minutes",
             60: "1 Hour"
         ], required: true, defaultValue: "60")
+        input("powerScale", "enum", title: "Scale used for POWER readings (energy still uses 'Scale' above)", options: ["1S", "1MIN", "Same as energy scale"], required: true, defaultValue: "1MIN")
         input name: "resetDaily", type: "bool", title: "Reset cumulative energy totals daily at midnight", defaultValue: false
         input name: "solarChannelName", type: "string", title: "Solar Channel Name (must match Emporia app exactly)", defaultValue: "Rooftop Solar Panels"
     }
 }
 
-def version() { return "2.4.10" }
+def version() { return "2.4.11" }
 
 def installed() {
     if (logEnable) log.info "Driver installed"
@@ -380,13 +381,42 @@ def refresh() {
                     // usage is the raw kWh value from the API for the scale window
                     def usage = (next_value.usage ?: 0) as BigDecimal
                     if (name == "TotalUsage") { totalUsageKwh += usage }
-                    if (name == solarName)    { solarKwh += usage }
+                    if (name == solarName)    { solarKwh += usage.abs() }
                 }
             }
 
-            // Power values for MainsFromGrid/ToGrid (convert raw kWh to Wh for power display)
-            def mainsFromGridWh = Math.max(0, convertToWh(totalUsageKwh) - convertToWh(solarKwh))
-            def mainsToGridWh   = Math.max(0, convertToWh(solarKwh) - convertToWh(totalUsageKwh))
+            // --- Power: use a short window (default 1MIN) so power is near-instantaneous.
+            // Energy keeps using the longer "scale" window above (see energyFactor()).
+            def powerDevices = devices
+            def powerSc = scale
+            def pScale = settings.powerScale ?: "1MIN"
+            if (pScale != "Same as energy scale" && pScale != scale) {
+                try {
+                    def pCommand = "AppAPI?apiMethod=getDeviceListUsages&deviceGids=${Gid_string}&instant=${instant}&scale=${pScale}&energyUnit=${energyUnit}"
+                    if (debugLog) log.debug "${host}${pCommand}"
+                    def PJSON = httpGet([uri: "${host}${pCommand}", headers: ['authtoken': state.idToken]]) { resp -> resp.data }
+                    powerDevices = PJSON.deviceListUsages.devices
+                    powerSc = pScale
+                } catch (pe) {
+                    log.warn "Power request (${pScale}) failed, falling back to ${scale} window: ${pe.message}"
+                }
+            }
+
+            def powerWhMap = [:]
+            def totalUsagePwKwh = 0
+            def solarPwKwh = 0
+            powerDevices.each { pv ->
+                pv.channelUsages.each { pc ->
+                    def pUsage = (pc.usage ?: 0) as BigDecimal
+                    if (pc.name == "TotalUsage") { totalUsagePwKwh += pUsage }
+                    if (pc.name == solarName)    { solarPwKwh += pUsage.abs() }
+                    powerWhMap["${pc.deviceGid}_${pc.channelNum}".toString()] = convertToWhScale(pUsage, powerSc)
+                }
+            }
+
+            // Power values for MainsFromGrid/ToGrid
+            def mainsFromGridWh = Math.max(0, convertToWhScale(totalUsagePwKwh, powerSc) - convertToWhScale(solarPwKwh, powerSc))
+            def mainsToGridWh   = Math.max(0, convertToWhScale(solarPwKwh, powerSc) - convertToWhScale(totalUsagePwKwh, powerSc))
 
             // Energy values for MainsFromGrid/ToGrid — raw kWh from API, no double conversion
             def mainsFromGridKwh = (totalUsageKwh - solarKwh).max(0)
@@ -424,7 +454,8 @@ def refresh() {
                     // usage is raw kWh from the API for the scale window
                     def usageKwh    = (next_value.usage ?: 0) as BigDecimal
                     // Power = convert raw kWh back to instantaneous Wh equivalent
-                    def Wh          = convertToWh(usageKwh)
+                    def stableKey   = "${gid}_${channelNum}".toString()
+                    def Wh          = powerWhMap.containsKey(stableKey) ? powerWhMap[stableKey] : convertToWh(usageKwh)
 
                     if (channelName == "Main") {
                         combinedTotalsWh += Wh
@@ -486,8 +517,12 @@ def authToken(token) {
 // Note: usageKwh here is already in kWh (raw from API, NOT pre-multiplied).
 // ---------------------------------------------------------------------------
 def convertToWh(usageKwh) {
+    return convertToWhScale(usageKwh, scale)
+}
+
+def convertToWhScale(usageKwh, String sc) {
     if (usageKwh != null) {
-        switch (scale) {
+        switch (sc) {
             case "1S":
                 return Math.round(usageKwh * 1000 * 3600)
             case "1MIN":
