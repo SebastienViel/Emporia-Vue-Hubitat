@@ -47,7 +47,7 @@ metadata {
     }
 }
 
-def version() { return "2.4.11" }
+def version() { return "2.4.12" }
 
 def installed() {
     if (logEnable) log.info "Driver installed"
@@ -374,6 +374,9 @@ def refresh() {
             def totalUsageKwh = 0
             def solarKwh = 0
             def solarName = settings.solarChannelName ?: "Rooftop Solar Panels"
+            def solarFound = false
+            def seenNames = []
+            def isSolar = { n -> n != null && n.toString().trim().equalsIgnoreCase(solarName.toString().trim()) }
 
             devices.each { value ->
                 value.channelUsages.each { next_value ->
@@ -381,8 +384,13 @@ def refresh() {
                     // usage is the raw kWh value from the API for the scale window
                     def usage = (next_value.usage ?: 0) as BigDecimal
                     if (name == "TotalUsage") { totalUsageKwh += usage }
-                    if (name == solarName)    { solarKwh += usage.abs() }
+                    if (name != null) { seenNames << name }
+                    if (isSolar(name))        { solarFound = true; solarKwh += usage.abs() }
                 }
+            }
+
+            if (!solarFound) {
+                log.warn "Solar channel '${solarName}' NOT found - grid import will equal total usage and export will stay 0. Channels returned: ${seenNames.unique()}"
             }
 
             // --- Power: use a short window (default 1MIN) so power is near-instantaneous.
@@ -409,7 +417,7 @@ def refresh() {
                 pv.channelUsages.each { pc ->
                     def pUsage = (pc.usage ?: 0) as BigDecimal
                     if (pc.name == "TotalUsage") { totalUsagePwKwh += pUsage }
-                    if (pc.name == solarName)    { solarPwKwh += pUsage.abs() }
+                    if (isSolar(pc.name))        { solarPwKwh += pUsage.abs() }
                     powerWhMap["${pc.deviceGid}_${pc.channelNum}".toString()] = convertToWhScale(pUsage, powerSc)
                 }
             }
