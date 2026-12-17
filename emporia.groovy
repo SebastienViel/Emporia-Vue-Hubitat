@@ -47,7 +47,7 @@ metadata {
     }
 }
 
-def version() { return "2.4.12" }
+def version() { return "2.4.13" }
 
 def installed() {
     if (logEnable) log.info "Driver installed"
@@ -83,11 +83,10 @@ def updated() {
     }
 
     if (state.tokenExpiry) {
-        def refreshTime = (state.tokenExpiry - now() - 300000) / 1000
-        runIn(refreshTime.toInteger(), refreshToken)
-        if (logEnable) log.info "Token refresh scheduled in ${refreshTime.toInteger()} seconds"
+        def secs = ((state.tokenExpiry - now() - 300000) / 1000).toInteger()
+        runIn(Math.max(secs, 1), refreshToken)
     }
-
+    
     state.version = version()
     if (!jsonState) {
         state.remove("JSON")
@@ -415,7 +414,7 @@ def refresh() {
             def solarPwKwh = 0
             powerDevices.each { pv ->
                 pv.channelUsages.each { pc ->
-                    def pUsage = (pc.usage ?: 0) as BigDecimal
+                    def pUsage = channelKwh(pc)
                     if (pc.name == "TotalUsage") { totalUsagePwKwh += pUsage }
                     if (isSolar(pc.name))        { solarPwKwh += pUsage.abs() }
                     powerWhMap["${pc.deviceGid}_${pc.channelNum}".toString()] = convertToWhScale(pUsage, powerSc)
@@ -460,7 +459,7 @@ def refresh() {
                     def gid         = next_value.deviceGid
                     def channelNum  = next_value.channelNum
                     // usage is raw kWh from the API for the scale window
-                    def usageKwh    = (next_value.usage ?: 0) as BigDecimal
+                    def usageKwh = channelKwh(next_value)
                     // Power = convert raw kWh back to instantaneous Wh equivalent
                     def stableKey   = "${gid}_${channelNum}".toString()
                     def Wh          = powerWhMap.containsKey(stableKey) ? powerWhMap[stableKey] : convertToWh(usageKwh)
@@ -502,6 +501,7 @@ def refresh() {
 
         } catch (e) {
             log.error "Error during refresh: ${e.message}"
+            if (e.message?.contains("401")) runIn(2, generateToken)
         }
     } else {
         log.error "Device GID not found. Please run the command to Get Device GID"
@@ -555,4 +555,14 @@ def fetchChild(String networkId, String label) {
         if (logEnable) log.info "Updated label for ${networkId}: '${cd.label}' -> '${label}'"
     }
     return cd
+}
+def treeKwh(ch) {
+    def kwh = (ch.usage ?: 0) as BigDecimal
+    ch.nestedDevices?.each { d -> d.channelUsages?.each { kwh += treeKwh(it) } }
+    return kwh
+}
+
+def channelKwh(ch) {
+    if (ch.name in ["Main", "TotalUsage", "Balance"]) return (ch.usage ?: 0) as BigDecimal
+    return treeKwh(ch)
 }
